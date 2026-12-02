@@ -81,6 +81,29 @@ class DjangoOrmListBackend(BaseListBackend):
     ordering, and pagination support.
     """
 
+    def get_filtered_queryset(self, view, request, config, search="", ordering=""):
+        """
+        Queryset of the list *before* pagination: ``view.get_queryset()`` + filter backends + config search + ordering.
+
+        Shared by :meth:`get_list_data` and the list export so both return exactly the same rows.
+        """
+        queryset = view.get_queryset()
+
+        # Apply filtering
+        queryset = self._apply_filters(queryset, view, request)
+
+        # Apply search
+        if search and config.get("enable_search", False):
+            queryset = self._apply_search(queryset, search, config.get("search_fields", []))
+
+        # Apply ordering
+        if ordering and config.get("enable_sorting", False):
+            queryset = self._apply_ordering(queryset, ordering, config.get("sorting_fields", []))
+        elif hasattr(view, "ordering"):
+            queryset = queryset.order_by(*view.ordering)
+
+        return queryset
+
     def get_list_data(self, view, request, config, page=1, per_page=20, search="", ordering=""):
         """
         Get list data from Django ORM QuerySet.
@@ -97,20 +120,7 @@ class DjangoOrmListBackend(BaseListBackend):
         Returns:
             Dict: List response with Django ORM data
         """
-        queryset = view.get_queryset()
-
-        # Apply filtering
-        queryset = self._apply_filters(queryset, view, request)
-
-        # Apply search
-        if search and config.get("enable_search", False):
-            queryset = self._apply_search(queryset, search, config.get("search_fields", []))
-
-        # Apply ordering
-        if ordering and config.get("enable_sorting", False):
-            queryset = self._apply_ordering(queryset, ordering, config.get("sorting_fields", []))
-        elif hasattr(view, "ordering"):
-            queryset = queryset.order_by(*view.ordering)
+        queryset = self.get_filtered_queryset(view, request, config, search=search, ordering=ordering)
 
         # Get total count before pagination
         total_count = queryset.count()

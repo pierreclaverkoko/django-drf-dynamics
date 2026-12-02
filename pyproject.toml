@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "django-drf-dynamics"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
     "django>=4.2",
     "djangorestframework>=3.14",
@@ -32,6 +32,10 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
 ]
+
+[project.optional-dependencies]
+export = ["openpyxl>=3.1", "reportlab>=4.0"]
+celery = ["celery>=5.3"]
 
 [project.urls]
 Homepage = "https://github.com/pierreclaverkoko/django-drf-dynamics"

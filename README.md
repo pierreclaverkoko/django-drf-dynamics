@@ -483,7 +483,7 @@ class ProductViewSet(RealtimeListMixin, DynamicListMixin, DrfDynamicsAPIViewMixi
 - `GET /products/list_metadata/` - Get list configuration metadata
 - `GET /products/list_configurations_metadata/` - Get all available configurations
 - `POST /products/subscribe_realtime_updates/` - Subscribe to real-time updates
-- `GET /products/export_list/` - Export list data in various formats
+- `POST /products/export/` - Export the full filtered list (CSV / XLSX / PDF), see [List export](#list-export)
 
 ### Advanced Autocomplete & Lookup
 
@@ -564,7 +564,105 @@ class AuthorViewSet(
 - **Cache Backend**: Pre-computed autocomplete data for ultra-fast responses
 - **Hybrid Backend**: Automatically selects the best backend based on query complexity
 
-#### Advanced Features
+#### List export
+
+Full-filtered-list export (CSV, XLSX, PDF) for any dynamic list viewset, as a background job.
+
+### Install and configure
+
+```bash
+pip install "django-drf-dynamics[export]"      # openpyxl (xlsx) + reportlab (pdf); csv needs nothing
+pip install "django-drf-dynamics[export,celery]"   # optional: run jobs on Celery
+```
+
+```python
+INSTALLED_APPS += ["django_drf_dynamics"]       # then: python manage.py migrate
+
+# urls.py (mount point is yours)
+path("exports/", include(("django_drf_dynamics.exports.urls", "exports"), namespace="exports")),
+
+# viewset
+from django_drf_dynamics.exports.mixins import ExportableDynamicListMixin
+
+class DepositViewSet(ExportableDynamicListMixin, DynamicListMixin, ..., viewsets.ModelViewSet):
+    export_source = "transactions.deposit"      # optional stable label (default: app_label.model)
+    export_exclude_fields = ("internal_notes",)  # optional extra exclusions
+```
+
+The mixin must come **before** the other list mixins. Opt out of a viewset with `export_enabled = False` (404).
+Celery tasks (`drf_dynamics.run_export_job`, `drf_dynamics.cleanup_exports`) are autodiscovered; Celery is optional:
+without a configured Celery app/broker (or with `DRF_DYNAMICS_EXPORT_ASYNC = False`) the job runs synchronously in the
+request, without threads, and the 202 body already has `status: "success"`.
+
+### Settings (all optional)
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `DRF_DYNAMICS_EXPORT_ASYNC` | `True` | use Celery when it is configured; `False` = always synchronous |
+| `DRF_DYNAMICS_EXPORT_QUEUE` | `None` | Celery queue of the export task |
+| `DRF_DYNAMICS_EXPORT_MAX_ROWS` | `100000` | above it the job fails with `too_many_rows` |
+| `DRF_DYNAMICS_EXPORT_PDF_MAX_ROWS` | `5000` | PDF row cap (rows are buffered) |
+| `DRF_DYNAMICS_EXPORT_CHUNK_SIZE` | `500` | rows serialised per chunk (progress / cancel granularity) |
+| `DRF_DYNAMICS_EXPORT_RETENTION_HOURS` | `24` | file lifetime after completion (`expires_at`) |
+| `DRF_DYNAMICS_EXPORT_STALE_MINUTES` | `120` | pending/running jobs older than this are failed (`timeout`) by the cleanup |
+| `DRF_DYNAMICS_EXPORT_MAX_CONCURRENT_PER_OWNER` | `3` | active jobs per owner, else `429 too_many_exports` |
+| `DRF_DYNAMICS_EXPORT_FORMATS` | `("csv","xlsx","pdf")` | enabled formats |
+| `DRF_DYNAMICS_EXPORT_STORAGE` | Django `default_storage` | dotted path of a storage class/instance/factory |
+| `DRF_DYNAMICS_EXPORT_PATH` | `exports/private` | key prefix inside the storage (files are `<prefix>/<job>/<uuid>.<ext>`) |
+| `DRF_DYNAMICS_EXPORT_DENY_FIELDS` | password, secret, token, api_key, ... | field-name tokens never exported |
+| `DRF_DYNAMICS_EXPORT_OWNER_RESOLVER` | user pk | dotted `callable(request) -> str`: owner scoping of jobs |
+| `DRF_DYNAMICS_EXPORT_CONTEXT_CAPTURE` / `_CONTEXT_RESTORE` | none | `capture(request) -> dict` (JSON) stored on the job and `restore(request, dict)` applied to the request rebuilt in the worker (e.g. an auth token carrying an active role/tenant) |
+| `DRF_DYNAMICS_EXPORT_FORWARD_HEADERS` | `("HTTP_ACCEPT_LANGUAGE",)` | `request.META` keys replayed in the worker |
+| `DRF_DYNAMICS_EXPORT_PERMISSION_CLASSES` | `[IsAuthenticated]` | permissions of the job endpoints |
+| `DRF_DYNAMICS_EXPORT_DOWNLOAD_URL_NAME` / `_BASE_URL` | none / `/api/v1/exports/` | how `download_url` is built (`reverse(name, kwargs={"pk": id})`, else base URL) |
+
+Use a **private** storage (not served by your web server); the download endpoint is the only access path.
+Schedule the cleanup (`drf_dynamics.cleanup_exports` task or `manage.py cleanup_exports`).
+
+### API contract
+
+`POST <list>/export/?<same query string as the list GET>` body `{"format": "csv"|"xlsx"|"pdf", "columns": [...]}`
+
+* The query string (filters, `search`, `ordering`, `config`) is the list's; pagination params are ignored.
+* `columns` is optional: field keys, or `{"key", "label"}` objects to override a header. Default: the fields of the list
+  configuration (`config`). Allowed keys: those of any list configuration of the viewset. Otherwise `400 invalid_columns`.
+* The export impersonates the list action (`dynamic_list` for `DynamicListMixin` viewsets, else `list`; override with
+  `export_list_action`): its permissions, `get_queryset`, `filter_backends`, config search/sorting (the exact rows of
+  `dynamic_list`, via `DjangoOrmListBackend.get_filtered_queryset`), the list serializer and
+  `list_configurations` are reused, so composite cells (`primary (secondary)`), stacked cells, amounts
+  (`10.00 USD`), enum/choice titles and booleans are exported as the human value the list shows.
+* Answer: `202` + job JSON.
+* Plain viewsets (no queryset/serializer, hand-built `list` payload): set `export_via_list_response = True`; the worker
+  calls `list` page by page (`page`, `page_size` params; a list or `{"count", "results"}` payload) and exports the rows
+  (columns: `export_columns` or the keys of the first row).
+* `dynamic_list` meta and `list_metadata` expose `export_enabled` so UIs can hide the button.
+
+```json
+{"id": "uuid", "status": "pending|running|success|failed|cancelled", "format": "csv", "source": "app.model",
+ "filters": {"status": ["a", "b"]}, "total_rows": 0, "processed_rows": 0, "progress": 0, "file_name": "", "file_size": 0,
+ "download_url": null, "error_code": "", "created_at": "...", "finished_at": null, "expires_at": null}
+```
+
+* `GET <mount>/` own jobs (filters `status`, `format`, `source`); `GET <mount>/<id>/`;
+  `DELETE <mount>/<id>/` cancels a pending/running job (200 + job) or removes a finished one (204);
+  `GET <mount>/<id>/download/` streams the file (owner only; `409 export_not_ready`, `410 export_expired`).
+* `error_code` values: `too_many_rows`, `permission_denied`, `invalid_filters`, `invalid_columns`, `format_unavailable`,
+  `timeout`, `queue_unavailable`, `storage_failed`, `export_failed`. Exception messages are never exposed.
+* Request errors: `{"error_code", "detail"}` with 400 (`invalid_format`, `invalid_columns`, `format_unavailable`),
+  `429 too_many_exports` (with `Retry-After`).
+
+### Security notes
+
+* Formula injection: any text cell starting with `= + - @ TAB CR` (and not a plain number) is prefixed with `'`.
+* No secrets: serializer fields whose name matches the deny-list, fields of a field class with `exportable = False`,
+  names in `export_exclude_fields` (viewset) or `Meta.export_exclude` (serializer) are never exported or requestable.
+* Owner scoping: jobs are filtered by `get_export_owner(request)` (hook `DRF_DYNAMICS_EXPORT_OWNER_RESOLVER`); the
+  worker re-runs the list permissions with the original user before reading any row.
+* Hooks on the mixin: `get_export_owner(request)`, `get_export_source()`, `on_export_requested(request, job)` (audit).
+
+Run the library tests with `python -m django test django_drf_dynamics --settings=django_drf_dynamics.tests.settings`.
+
+## Advanced Features
 
 - **Fuzzy Matching**: Intelligent similarity matching with configurable thresholds
 - **Multi-Field Search**: Search across multiple fields with individual weights
@@ -693,7 +791,7 @@ When you use the dynamic mixins, your ViewSets automatically get these powerful 
 - `GET /api/model/list_metadata/?config=detailed` - Get list configuration metadata
 - `GET /api/model/list_configurations_metadata/` - Get all available configurations
 - `POST /api/model/subscribe_realtime_updates/` - Subscribe to WebSocket updates
-- `GET /api/model/export_list/?format=csv&config=compact` - Export list data
+- `POST /api/model/export/?config=compact` - Export the full filtered list (see [List export](#list-export))
 - `POST /api/model/bulk_action/` - Perform bulk operations on list items
 
 ### 🔍 Advanced Autocomplete & Lookup Endpoints

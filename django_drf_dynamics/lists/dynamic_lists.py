@@ -272,6 +272,13 @@ class DynamicListMixin(ListConfigurationMixin):
                 ordering=ordering,
             )
 
+            # Tell the UI whether the list can be exported (ExportableDynamicListMixin)
+            meta = list_data.get("meta") if isinstance(list_data, dict) else None
+            if isinstance(meta, dict):
+                meta["export_enabled"] = bool(
+                    getattr(self, "export_enabled", False) and hasattr(self, "export")
+                )
+
             # Cache the result
             self.set_cached_list_data(cache_key, list_data)
 
@@ -300,6 +307,7 @@ class DynamicListMixin(ListConfigurationMixin):
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
         metadata = {
+            "export_enabled": bool(getattr(self, "export_enabled", False) and hasattr(self, "export")),
             "config_name": config_name,
             "fields": self._get_field_metadata(config.get("fields", [])),
             "pagination": {
